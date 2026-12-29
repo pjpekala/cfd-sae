@@ -54,7 +54,7 @@ VM name is `cfd` throughout. `colab.sh` hardcodes `SESSION=cfd`, `VM_DIR=/conten
 bash scripts/colab.sh --dry-run run train_mgn --run-name myrun --epochs 25
 ```
 
-Repo URL for `sync` is taken from `git remote get-url origin` (ssh `git@host:org/repo.git` auto-converted to https). Override with `bash scripts/colab.sh --repo-url https://github.com/you/cfd-sae sync`.
+Repo URL for `sync` is taken from `git remote get-url origin` (ssh `git@host:org/repo.git` auto-converted to https), and the VM syncs the **currently checked-out branch** (e.g. `fix/paper-fidelity-pipeline`) by default. Override with `bash scripts/colab.sh --repo-url https://github.com/you/cfd-sae --branch main sync`. Commands that need an existing VM (`drive`, `sync`, `data`, `run`, `download`, `console`) require `new` first and now fail with a clear message if session `cfd` does not exist. Also make sure `command -v colab` points where you expect: an activated `.venv` can shadow the global `google-colab-cli` tool install with an older version.
 
 ---
 

@@ -737,8 +737,10 @@ bash scripts/colab.sh sync         # clones/pulls this repo; re-run after each g
 ```
 
 The repo URL is taken from your local `git remote get-url origin` (ssh/git URLs
-are converted to https for the VM's anonymous clone). Override with `--repo-url`
-if needed.
+are converted to https for the VM's anonymous clone), and `sync` deploys the
+currently checked-out branch (override with `--branch <name>`). Override the URL
+with `--repo-url` if needed. Run `bash scripts/colab.sh new` before `drive`
+(`drive` now fails with a clear message if session `cfd` does not exist).
 
 ### Download the dataset (once per Drive)
 

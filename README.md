@@ -84,8 +84,11 @@ bash scripts/colab.sh stop
 ```
 
 The repo URL is taken from your local `git remote get-url origin` (ssh/git URLs
-are converted to https for the VM's anonymous clone). Override with `--repo-url`
-if needed. Use `--dry-run` to preview any command without executing it.
+are converted to https for the VM's anonymous clone), and `sync` deploys the
+currently checked-out branch (override with `--branch <name>`). Override with
+`--repo-url` if needed. Use `--dry-run` to preview any command without executing
+it. Run `new` before `drive` (commands requiring an existing VM fail clearly if
+session `cfd` does not exist).
 
 ## Authenticating the Colab CLI
 

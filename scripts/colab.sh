@@ -9,7 +9,7 @@
 # No environment variables. All knobs are flags or hardcoded defaults.
 #
 # Usage:
-#   bash scripts/colab.sh [--dry-run] [--auth adc|oauth2] [--session <name>] [--repo-url <url>] <command> [args...]
+#   bash scripts/colab.sh [--dry-run] [--auth adc|oauth2] [--session <name>] [--repo-url <url>] [--branch <name>] <command> [args...]
 #
 # Commands:
 #   new [--gpu T4|L4|A100|CPU]   Provision the VM (default GPU: T4)
@@ -46,6 +46,7 @@ GPU="T4"
 
 DRY_RUN=0
 REPO_URL=""
+BRANCH=""
 AUTH=""
 
 usage() {
@@ -66,6 +67,22 @@ run_local() {
     echo "[dry-run] $*"
   else
     "$@"
+  fi
+}
+
+# Fail clearly if the VM/session has not been provisioned (some colab CLI
+# versions otherwise crash with AttributeError on a missing session).
+require_session() {
+  [[ "$DRY_RUN" == 1 ]] && return 0
+  local rc=0
+  if [[ -n "$AUTH" ]]; then
+    colab --auth="$AUTH" status -s "$SESSION" >/dev/null 2>&1 || rc=$?
+  else
+    colab status -s "$SESSION" >/dev/null 2>&1 || rc=$?
+  fi
+  if [[ "$rc" != 0 ]]; then
+    echo "error: no active Colab session '$SESSION'. Run 'bash scripts/colab.sh new' first." >&2
+    exit 2
   fi
 }
 
@@ -125,6 +142,7 @@ cmd_new() {
 }
 
 cmd_drive() {
+  require_session
   if [[ -n "$AUTH" ]]; then
     run_local colab --auth="$AUTH" drivemount -s "$SESSION"
   else
@@ -133,6 +151,7 @@ cmd_drive() {
 }
 
 cmd_sync() {
+  require_session
   local repo="${REPO_URL:-$(repo_url_from_git || true)}"
   if [[ -z "$repo" ]]; then
     echo "error: no git remote 'origin'. Set one (git remote add origin <url>) or pass --repo-url <url>." >&2
@@ -142,13 +161,32 @@ cmd_sync() {
     echo "error: repo URL must not contain single quotes or whitespace: $repo" >&2
     exit 2
   fi
+  # Default to the currently checked-out branch so feature branches (e.g.
+  # fix/paper-fidelity-pipeline) are synced to the VM, not just main.
+  local branch="$BRANCH"
+  if [[ -z "$branch" ]]; then
+    branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    [[ "$branch" == "HEAD" ]] && branch=""
+  fi
+  if [[ -n "$branch" && ! "$branch" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+    echo "error: invalid branch name: $branch" >&2
+    exit 2
+  fi
   local py
   printf -v py '%s\n' \
     "import os, shutil, subprocess" \
     "vm = '$VM_DIR'" \
     "repo = '$repo'" \
+    "branch = '$branch'" \
     "if not os.path.isdir(vm):" \
-    "    subprocess.run(['git', 'clone', '--depth', '1', repo, vm], check=True)" \
+    "    cmd = ['git', 'clone', '--depth', '1']" \
+    "    if branch:" \
+    "        cmd += ['--branch', branch]" \
+    "    cmd += [repo, vm]" \
+    "    subprocess.run(cmd, check=True)" \
+    "elif branch:" \
+    "    subprocess.run(['git', '-C', vm, 'fetch', '--depth', '1', 'origin', branch], check=True)" \
+    "    subprocess.run(['git', '-C', vm, 'checkout', '-B', branch, 'FETCH_HEAD'], check=True)" \
     "else:" \
     "    subprocess.run(['git', '-C', vm, 'pull', '--ff-only'], check=True)" \
     "if shutil.which('uv') is None:" \
@@ -159,6 +197,7 @@ cmd_sync() {
 }
 
 cmd_data() {
+  require_session
   local py
   printf -v py '%s\n' \
     "import os, subprocess" \
@@ -180,6 +219,7 @@ cmd_data() {
 }
 
 cmd_run() {
+  require_session
   [[ $# -ge 1 ]] || { echo "usage: colab.sh run <stage> [stage args...]" >&2; exit 2; }
   local stage="$1"
   shift
@@ -207,6 +247,7 @@ cmd_run() {
 }
 
 cmd_download() {
+  require_session
   [[ $# -ge 1 ]] || { echo "usage: colab.sh download <run-name> [--tb-only]" >&2; exit 2; }
   local run="$1"
   shift || true
@@ -282,6 +323,7 @@ cmd_download() {
 }
 
 cmd_tensorboard() {
+  require_session
   local run="${1:-}"
   [[ -n "$run" ]] || { echo "usage: colab.sh tensorboard <run-name> [--port 6006] [--poll] [--poll-interval 10] [--tb-only]" >&2; exit 2; }
   shift || true
@@ -366,6 +408,7 @@ cmd_tensorboard() {
 }
 
 cmd_log() {
+  require_session
   local out="${1:-colab_run_log.md}"
   if [[ -n "$AUTH" ]]; then
     run_local colab --auth="$AUTH" log -s "$SESSION" -o "$out"
@@ -375,6 +418,7 @@ cmd_log() {
 }
 
 cmd_console() {
+  require_session
   if [[ -n "$AUTH" ]]; then
     run_local colab --auth="$AUTH" console -s "$SESSION"
   else
@@ -416,6 +460,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --session) SESSION="${2:?--session needs a value}"; shift 2 ;;
     --repo-url) REPO_URL="${2:?--repo-url needs a value}"; shift 2 ;;
+    --branch) BRANCH="${2:?--branch needs a value}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     -*) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
