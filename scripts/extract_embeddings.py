@@ -26,10 +26,15 @@ if str(PROJECT_ROOT) not in sys.path:
 import torch
 
 from src.cli import add_common_args
-from src.config import load_hardware_config, write_resolved_config, write_run_metadata
+from src.config import (
+    load_hardware_config,
+    read_stage_config,
+    write_resolved_config,
+    write_run_metadata,
+)
 from src.env import get_env
 from src.models.mgn import MeshGraphNet, MGNConfig
-from src.utils.checkpoint import load_latest
+from src.utils.checkpoint import load_checkpoint_file, load_latest
 
 
 def parse_args() -> argparse.Namespace:
@@ -48,6 +53,12 @@ def parse_args() -> argparse.Namespace:
         "--mgn-run",
         default=None,
         help="Run name that produced the MGN checkpoint (default: this run-name).",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        choices=["best", "latest"],
+        default="best",
+        help="Which MGN checkpoint to extract from (best validation; falls back to latest).",
     )
     parser.add_argument(
         "--no-normalize", action="store_true", help="Disable feature normalization."
@@ -78,24 +89,63 @@ def main() -> None:
         base_dir=Path(args.base_dir) if args.base_dir else None,
     )
     config = load_hardware_config(env.root, env.hardware)
-    config_path = write_resolved_config(env, config)
-    _ = write_run_metadata(env, vars(args), config, stage="extract_embeddings")
+    config_path = write_resolved_config(env, config, stage="extract")
+    _ = write_run_metadata(env, vars(args), config, stage="extract")
 
     # Load the MGN checkpoint from the training run.
     mgn_run_name = args.mgn_run or env.run_name
     mgn_ckpt_dir = env.ckpt_root / mgn_run_name
-    ckpt = load_latest(mgn_ckpt_dir)
+    mgn_run_dir = env.run_dir if mgn_run_name == env.run_name else env.run_dir.parent / mgn_run_name
+    ckpt = None
+    ckpt_path = None
+    if args.checkpoint == "best":
+        best_path = mgn_ckpt_dir / "best.pt"
+        if best_path.exists():
+            ckpt = load_checkpoint_file(best_path)
+            ckpt_path = best_path
+    if ckpt is None:
+        ckpt = load_latest(mgn_ckpt_dir)
+        if ckpt is not None:
+            ckpt_path = sorted(mgn_ckpt_dir.glob("epoch_*.pt"))[-1]
     if ckpt is None:
         raise FileNotFoundError(
             f"No MGN checkpoint in {mgn_ckpt_dir}. Train MGN with --run-name {mgn_run_name} first."
         )
+    print(f"[extract] checkpoint={ckpt_path}")
 
-    cfg = MGNConfig(
-        hidden_dim=int(config.get("mgn", {}).get("hidden_dim", 128)),
-        message_passing_steps=int(config.get("mgn", {}).get("message_passing_steps", 9)),
-        node_in_dim=8,
-        edge_dim=3,
-    )
+    # Build the model from the architecture recorded in the checkpoint so
+    # extraction always uses the same depth/history/dims the weights were
+    # trained with (never the current hardware preset).
+    model_cfg_dict = ckpt.get("model_config")
+    if model_cfg_dict is None:
+        snapshot = read_stage_config(mgn_run_dir, "mgn")
+        if snapshot is None:
+            raise ValueError(
+                "MGN checkpoint has no model_config and no mgn config snapshot exists; "
+                "retrain with the current train_mgn.py."
+            )
+        m = snapshot.get("mgn", {})
+        from src.data.cylinder_flow import node_feature_dim
+
+        history_frames = int(m.get("history_frames", 6))
+        model_cfg_dict = {
+            "hidden_dim": int(m.get("hidden_dim", 128)),
+            "edge_dim": 3,
+            "node_in_dim": node_feature_dim(history_frames),
+            "message_passing_steps": int(m.get("message_passing_steps", 9)),
+            "mlp_hidden": int(m.get("mlp_hidden", 128)),
+            "mlp_layers": int(m.get("mlp_layers", 3)),
+            "encoder_layers": int(m.get("encoder_layers", 1)),
+            "decoder_layers": int(m.get("decoder_layers", 1)),
+        }
+    cfg = MGNConfig(**model_cfg_dict)
+    hist_width = cfg.node_in_dim - 4 - 2
+    if hist_width <= 0 or hist_width % 2 != 0:
+        raise ValueError(
+            f"Invalid node_in_dim={cfg.node_in_dim}: expected 6 + 2*history_frames."
+        )
+    history_frames = hist_width // 2
+    print(f"[extract] MGN cfg: {model_cfg_dict} (history_frames={history_frames})")
     model = MeshGraphNet(cfg).to(env.device)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
@@ -116,7 +166,7 @@ def main() -> None:
             save_stats(stats, env.data_dir)
             print(f"[normalize] saved stats to {sp}")
 
-    out_dir = env.embed_dir / args.split
+    out_dir = env.embed_root / mgn_run_name / args.split
     out_dir.mkdir(parents=True, exist_ok=True)
 
     written = 0
@@ -127,7 +177,7 @@ def main() -> None:
                 break
             n_frames = example["velocity"].shape[0]
             for fr in range(n_frames - 1):
-                sample = build_sample(example, frame=fr)
+                sample = build_sample(example, frame=fr, history_frames=history_frames)
                 if stats is not None:
                     sample = normalize_graph_sample(sample, stats)
                 nf, ei, ea = to_tensors(sample, env.device)

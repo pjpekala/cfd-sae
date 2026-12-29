@@ -21,6 +21,8 @@ garbled tensors.
 
 from __future__ import annotations
 
+import json
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -39,8 +41,16 @@ SPLITS: tuple[str, ...] = ("train", "valid", "test")
 # silently collapse into the wrong bucket.
 OBSERVED_NODE_TYPES: tuple[int, ...] = (0, 4, 5, 6)
 
-# Classic MeshGraphNets uses 6 history frames; smoke path uses 1->1.
-DEFAULT_HISTORY_FRAMES = 1
+# MeshGraphNets (Pfaff et al. 2020) uses 6 history frames; the paper adopts
+# the original MGN hyperparameter configuration (§4.2).
+DEFAULT_HISTORY_FRAMES = 6
+
+
+def node_feature_dim(history_frames: int = DEFAULT_HISTORY_FRAMES) -> int:
+    """Input width of node features: node-type one-hot + history + mesh_pos."""
+    if history_frames < 1:
+        raise ValueError(f"history_frames must be >= 1, got {history_frames}")
+    return len(OBSERVED_NODE_TYPES) + 2 * history_frames + 2
 
 
 class CylinderFlowError(Exception):
@@ -179,6 +189,137 @@ def split_reader(
             break
 
 
+# ---------------------------------------------------------------------------
+# Random-access TFRecord index
+# ---------------------------------------------------------------------------
+# A TFRecord file is a sequence of records::
+#     uint64 length | uint32 crc(length) | data[length] | uint32 crc(data)
+# See https://www.tensorflow.org/tutorials/load_data/tfrecord#tfrecord_format
+# We only need (offset, length) to seek directly to a record, which lets
+# training stream shuffled examples with bounded memory instead of decoding
+# the entire split up front.
+
+
+@dataclass(frozen=True)
+class RecordLocation:
+    """Location and lightweight shape metadata for one TFRecord example."""
+
+    offset: int
+    length: int
+    n_frames: int
+    n_nodes: int
+
+
+def scan_record_offsets(path: Path) -> list[tuple[int, int]]:
+    """Return ``(data_offset, data_length)`` for every record in *path*."""
+    locations: list[tuple[int, int]] = []
+    file_size = path.stat().st_size
+    with path.open("rb") as handle:
+        while handle.tell() < file_size:
+            header = handle.read(12)
+            if len(header) < 12:
+                raise CylinderFlowError(f"Truncated TFRecord header in {path}.")
+            length = struct.unpack("<Q", header[:8])[0]
+            data_offset = handle.tell()
+            if data_offset + length + 4 > file_size:
+                raise CylinderFlowError(
+                    f"TFRecord record at offset {data_offset} in {path} extends past EOF."
+                )
+            locations.append((data_offset, int(length)))
+            handle.seek(length + 4, 1)  # skip payload + data CRC
+    return locations
+
+
+def read_record_at(path: Path, offset: int, length: int) -> bytes:
+    """Read raw record bytes at *offset* with *length*."""
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        data = handle.read(length)
+    if len(data) != length:
+        raise CylinderFlowError(
+            f"Short read at offset {offset} in {path}: got {len(data)} of {length} bytes."
+        )
+    return data
+
+
+def split_index_path(data_dir: Path, split: str) -> Path:
+    return Path(data_dir) / f"{split}_index.json"
+
+
+def build_split_index(
+    data_dir: Path,
+    split: str,
+    use_cache: bool = True,
+) -> list[RecordLocation]:
+    """Build (or load cached) random-access index for a split's TFRecord.
+
+    The cache stores the source file size/mtime so it is invalidated if the
+    TFRecord is replaced or re-downloaded.
+    """
+    _require_tfrecord()
+    path = ensure_split_exists(data_dir, split)
+    stat = path.stat()
+    cache_path = split_index_path(data_dir, split)
+    if use_cache and cache_path.exists():
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                payload.get("source_size") == stat.st_size
+                and payload.get("source_mtime_ns") == stat.st_mtime_ns
+            ):
+                return [
+                    RecordLocation(
+                        offset=int(r["offset"]),
+                        length=int(r["length"]),
+                        n_frames=int(r["n_frames"]),
+                        n_nodes=int(r["n_nodes"]),
+                    )
+                    for r in payload["records"]
+                ]
+        except Exception:
+            # Corrupt/stale cache: fall through and rebuild.
+            pass
+
+    records: list[RecordLocation] = []
+    for offset, length in scan_record_offsets(path):
+        example = decode_one(read_record_at(path, offset, length))
+        # velocity is [T, N, 2]; pressure is [T, N].
+        n_frames = int(example["velocity"].shape[0])
+        n_nodes = int(example["mesh_pos"].shape[0])
+        records.append(
+            RecordLocation(offset=offset, length=length, n_frames=n_frames, n_nodes=n_nodes)
+        )
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(
+        json.dumps(
+            {
+                "split": split,
+                "source_size": stat.st_size,
+                "source_mtime_ns": stat.st_mtime_ns,
+                "records": [
+                    {
+                        "offset": r.offset,
+                        "length": r.length,
+                        "n_frames": r.n_frames,
+                        "n_nodes": r.n_nodes,
+                    }
+                    for r in records
+                ],
+            },
+            indent=1,
+        ),
+        encoding="utf-8",
+    )
+    return records
+
+
+def read_example_at(data_dir: Path, split: str, location: RecordLocation) -> dict[str, np.ndarray]:
+    """Decode one example at a previously indexed location."""
+    path = ensure_split_exists(data_dir, split)
+    return decode_one(read_record_at(path, location.offset, location.length))
+
+
 @dataclass
 class GraphSample:
     """A single training sample (one frame window) as dense numpy arrays.
@@ -233,8 +374,12 @@ def build_sample(
     """Build a next-frame graph sample from an example at ``frame``.
 
     Predicts frame ``t+1`` from frames ``[t-history+1 .. t]`` velocity, node
-    type, and mesh position. Falls back to available history near the start.
+    type, and mesh position. Near the start of a trajectory the available
+    history is left-padded by repeating the first frame, so the node feature
+    width is always constant (``history_frames`` columns of velocity).
     """
+    if history_frames < 1:
+        raise ValueError(f"history_frames must be >= 1, got {history_frames}")
     mesh_pos = example["mesh_pos"]
     node_type = example["node_type"]
     cells = example["cells"]
@@ -245,7 +390,7 @@ def build_sample(
     if not 0 <= frame < n_frames - 1:
         raise ValueError(
             f"frame {frame} out of range for {n_frames} frames "
-            "(need frame in [0, {n_frames-2}] to predict t+1)."
+            "(need frame in [0, n_frames-2] to predict t+1)."
         )
 
     # ----- node features -----
@@ -258,7 +403,10 @@ def build_sample(
     # Unknown codes -> zero vector (handled, not asserted away).
 
     start = max(0, frame - history_frames + 1)
-    hist = velocity[start : frame + 1]  # [h, N, 2]
+    hist = velocity[start : frame + 1]  # [<=h, N, 2]
+    if hist.shape[0] < history_frames:
+        pad = np.repeat(hist[:1], history_frames - hist.shape[0], axis=0)
+        hist = np.concatenate([pad, hist], axis=0)
     # Reshape to per-node history: [N, h*2].
     hist_feat = hist.transpose(1, 0, 2).reshape(node_type.shape[0], -1).astype(np.float32)
 
@@ -338,6 +486,28 @@ class NormalizationStats:
         )
 
 
+def _update_moments(
+    count: int, mean: np.ndarray, m2: np.ndarray, batch: np.ndarray
+) -> tuple[int, np.ndarray, np.ndarray]:
+    """Chan et al. parallel moments update for a batch of rows.
+
+    ``batch`` is ``[M, K]``; returns updated ``(count, mean[K], m2[K])`` where
+    ``m2`` is the sum of squared deviations from the mean.
+    """
+    n_b = int(batch.shape[0])
+    if n_b == 0:
+        return count, mean, m2
+    batch_mean = batch.mean(axis=0)
+    batch_m2 = ((batch - batch_mean) ** 2).sum(axis=0)
+    if count == 0:
+        return n_b, batch_mean, batch_m2
+    n_new = count + n_b
+    delta = batch_mean - mean
+    new_mean = mean + delta * (n_b / n_new)
+    new_m2 = m2 + batch_m2 + (delta**2) * (count * n_b / n_new)
+    return n_new, new_mean, new_m2
+
+
 def compute_stats(
     data_dir: Path,
     split: str,
@@ -345,48 +515,35 @@ def compute_stats(
 ) -> NormalizationStats:
     """Compute streaming normalization stats over a split.
 
-    Uses a numerically stable running mean/std (Welford) over all velocity
-    vectors and pressures. Mesh bounds and node-type histograms are tracked
-    across examples. Safe for variable ``N``/``T`` per example.
+    Uses a numerically stable vectorized running mean/std (Chan's parallel
+    update) over all velocity vectors and pressures. Mesh bounds and node-type
+    histograms are tracked across examples. Safe for variable ``N``/``T`` per
+    example.
     """
+    v_count = 0
     v_mean = np.zeros(2, dtype=np.float64)
-    v_var = np.zeros(2, dtype=np.float64)
-    p_mean = 0.0
-    p_var = 0.0
-    p_min = np.inf
-    p_max = -np.inf
+    v_m2 = np.zeros(2, dtype=np.float64)
+    p_count = 0
+    p_mean = np.zeros(1, dtype=np.float64)
+    p_m2 = np.zeros(1, dtype=np.float64)
     m_min = np.full(2, np.inf, dtype=np.float64)
     m_max = np.full(2, -np.inf, dtype=np.float64)
-    e_rel_mean = np.zeros(2, dtype=np.float64)
-    e_rel_var = np.zeros(2, dtype=np.float64)
-    e_dist_mean = 0.0
-    e_dist_var = 0.0
+    e_count = 0
+    # Columns: edge_rel_x, edge_rel_y, edge_dist
+    e_mean = np.zeros(3, dtype=np.float64)
+    e_m2 = np.zeros(3, dtype=np.float64)
     type_counts: dict[int, int] = {}
-    n_vectors = 0  # velocity vector count (N*T)
-    p_count = 0
-    n_edges_total = 0
     n_examples = 0
     n_nodes_total = 0
 
     for ex in split_reader(data_dir, split, max_examples=max_examples):
         vel = ex["velocity"].reshape(-1, 2).astype(np.float64)  # [N*T, 2]
-        pres = ex["pressure"].reshape(-1).astype(np.float64)  # [N*T]
+        pres = ex["pressure"].reshape(-1, 1).astype(np.float64)  # [N*T, 1]
         mp = ex["mesh_pos"].astype(np.float64)
         nt = ex["node_type"]
 
-        for j in range(2):
-            for x in vel[:, j]:
-                n_vectors += 1
-                delta = x - v_mean[j]
-                v_mean[j] += delta / n_vectors
-                v_var[j] += delta * (x - v_mean[j])
-        for x in pres:
-            p_count += 1
-            d = x - p_mean
-            p_mean += d / p_count
-            p_var += d * (x - p_mean)
-        p_min = min(p_min, float(pres.min()))
-        p_max = max(p_max, float(pres.max()))
+        v_count, v_mean, v_m2 = _update_moments(v_count, v_mean, v_m2, vel)
+        p_count, p_mean, p_m2 = _update_moments(p_count, p_mean, p_m2, pres)
 
         m_min = np.minimum(m_min, mp.min(axis=0))
         m_max = np.maximum(m_max, mp.max(axis=0))
@@ -394,34 +551,24 @@ def compute_stats(
             type_counts[int(code)] = type_counts.get(int(code), 0) + int((nt == code).sum())
 
         edge_index = _edges_from_cells(ex["cells"])
-        src = mp[edge_index[0]]
-        dst = mp[edge_index[1]]
-        rel = dst - src
-        dist = np.linalg.norm(rel, axis=1)
-        for k in range(rel.shape[0]):
-            n_edges_total += 1
-            for j in range(2):
-                delta = rel[k, j] - e_rel_mean[j]
-                e_rel_mean[j] += delta / n_edges_total
-                e_rel_var[j] += delta * (rel[k, j] - e_rel_mean[j])
-            d = dist[k] - e_dist_mean
-            e_dist_mean += d / n_edges_total
-            e_dist_var += d * (dist[k] - e_dist_mean)
+        rel = mp[edge_index[1]] - mp[edge_index[0]]
+        dist = np.linalg.norm(rel, axis=1, keepdims=True)
+        edge_feats = np.concatenate([rel, dist], axis=1)  # [E, 3]
+        e_count, e_mean, e_m2 = _update_moments(e_count, e_mean, e_m2, edge_feats)
 
         n_examples += 1
         n_nodes_total += nt.shape[0]
 
-    if n_vectors == 0 or p_count == 0:
+    if v_count == 0 or p_count == 0:
         raise CylinderFlowError(f"No samples consumed from split '{split}'.")
 
     eps = 1e-8
-    v_std = np.sqrt(v_var / n_vectors).astype(np.float32)
-    v_std = np.maximum(v_std, eps)
-    p_std = max(float(np.sqrt(p_var / p_count)), eps)
-    if n_edges_total > 0:
-        e_rel_std = np.sqrt(e_rel_var / n_edges_total).astype(np.float32)
-        e_rel_std = np.maximum(e_rel_std, eps)
-        e_dist_std = max(float(np.sqrt(e_dist_var / n_edges_total)), eps)
+    v_std = np.maximum(np.sqrt(v_m2 / v_count), eps).astype(np.float32)
+    p_std = max(float(np.sqrt(p_m2[0] / p_count)), eps)
+    if e_count > 0:
+        e_std = np.maximum(np.sqrt(e_m2 / e_count), eps)
+        e_rel_std = e_std[:2].astype(np.float32)
+        e_dist_std = float(e_std[2])
     else:
         e_rel_std = np.ones(2, dtype=np.float32)
         e_dist_std = 1.0
@@ -429,16 +576,16 @@ def compute_stats(
     return NormalizationStats(
         velocity_mean=v_mean.astype(np.float32),
         velocity_std=v_std,
-        pressure_mean=p_mean,
+        pressure_mean=float(p_mean[0]),
         pressure_std=p_std,
         mesh_pos_min=m_min.astype(np.float32),
         mesh_pos_max=m_max.astype(np.float32),
         node_type_counts=type_counts,
         n_examples=n_examples,
         n_nodes_total=n_nodes_total,
-        edge_rel_mean=e_rel_mean.astype(np.float32),
+        edge_rel_mean=e_mean[:2].astype(np.float32),
         edge_rel_std=e_rel_std,
-        edge_dist_mean=float(e_dist_mean),
+        edge_dist_mean=float(e_mean[2]),
         edge_dist_std=float(e_dist_std),
     )
 
@@ -482,11 +629,18 @@ def normalize_graph_sample(
 
     n_types = len(OBSERVED_NODE_TYPES)
     vel_start = n_types
-    vel_end = vel_start + 2
-    pos_start = vel_end
+    pos_start = nf.shape[1] - 2
+    hist_width = pos_start - vel_start
+    if hist_width <= 0 or hist_width % 2 != 0:
+        raise CylinderFlowError(
+            f"Unexpected node feature width {nf.shape[1]}: cannot locate velocity history."
+        )
 
     v_std = np.maximum(stats.velocity_std, eps)
-    nf[:, vel_start:vel_end] = (nf[:, vel_start:vel_end] - stats.velocity_mean) / v_std
+    n_hist = hist_width // 2
+    v_mean_tiled = np.tile(stats.velocity_mean, n_hist)
+    v_std_tiled = np.tile(v_std, n_hist)
+    nf[:, vel_start:pos_start] = (nf[:, vel_start:pos_start] - v_mean_tiled) / v_std_tiled
 
     pos_range = stats.mesh_pos_max - stats.mesh_pos_min
     pos_range = np.maximum(pos_range, eps)

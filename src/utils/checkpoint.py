@@ -44,12 +44,20 @@ def save_checkpoint(
     return target
 
 
-def load_latest(ckpt_dir: Path) -> dict[str, Any] | None:
+def load_checkpoint_file(path: Path) -> dict[str, Any]:
+    """Load one checkpoint file on CPU.
+
+    Checkpoints are our own artifacts and include RNG state (numpy arrays /
+    Python tuples), which PyTorch >=2.6's ``weights_only`` default rejects.
+    """
     if torch is None:
         raise RuntimeError("torch is required for checkpoint loading")
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    return state
+
+
+def load_latest(ckpt_dir: Path) -> dict[str, Any] | None:
     checkpoints = sorted(ckpt_dir.glob("epoch_*.pt"))
     if not checkpoints:
         return None
-    latest = checkpoints[-1]
-    state = torch.load(latest, map_location="cpu")
-    return state
+    return load_checkpoint_file(checkpoints[-1])

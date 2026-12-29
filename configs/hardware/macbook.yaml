@@ -5,9 +5,12 @@ analysis_batch_size: 500
 mgn:
   hidden_dim: 128
   message_passing_steps: 9
+  mlp_hidden: 128
+  mlp_layers: 3
+  history_frames: 6
   epochs: 5
 sae:
   expansion: 8
   lambda_l1: 3.0e-4
-  batch_size: 64
+  batch_size: 128
   lr: 1.0e-4

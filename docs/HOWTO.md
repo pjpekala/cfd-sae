@@ -48,15 +48,19 @@ data and then interprets what the model has learned using a sparse autoencoder:
 
 **Stage 1 — `train_mgn.py`**: Trains a MeshGraphNet to predict the next frame of
 velocity and pressure on a 2D cylinder-flow mesh. The model uses 9 message-passing
-steps with hidden dimension 128 (paper specification).
+steps with hidden dimension 128 (paper specification), 6 velocity-history frames
+(left-padded near trajectory start), residual update MLPs with two hidden layers
+and LayerNorm, and the paper's per-node squared-error loss.
 
-**Stage 2 — `extract_embeddings.py`**: Runs the trained MGN in inference mode and
-saves the **pre-decoder node embeddings** `h_i` (the frozen representation the
-SAE trains on) as chunked `.npy` files.
+**Stage 2 — `extract_embeddings.py`**: Runs the trained MGN (best validation
+checkpoint by default) in inference mode and saves the **pre-decoder node
+embeddings** `h_i` (the frozen representation the SAE trains on) as chunked
+`.npy` files.
 
-**Stage 3 — `train_sae.py`**: Trains a sparse autoencoder (Linear→ReLU encoder,
-Linear decoder with unit-norm dictionary atoms) on the extracted embeddings.
-Loss = reconstruction MSE + `lambda_l1` * L1 sparsity penalty. Includes
+**Stage 3 — `train_sae.py`**: Trains a sparse autoencoder on raw frozen
+embeddings: encoder `z = ReLU((h - b_dec) W_enc + b_enc)`, decoder
+`h_hat = z W_dec + b_dec` with unit-L2 dictionary atoms, and per-sample loss
+`||h_hat - h||_2^2 + lambda_l1 * ||z||_1` (paper Eqs. 4-6). Includes
 early-stopping on a held-out validation set.
 
 **Stage 4 — `analyze.py`**: Encodes all embeddings through the trained SAE and
@@ -204,8 +208,7 @@ uv run python scripts/train_sae.py \
 
 **Expected output:**
 ```
-[sae] embedding files: 1200 (split=test) train=1080 val=120
-[sae] computed embedding norm over 1080 train files -> embedding_stats.npz
+[sae] embeddings=embeddings/smoke-run files=1200 (split=test) train=1080 val=120
 epoch=1 step=20 loss=0.023456
 epoch=1 step=40 loss=0.019876
 ...
@@ -262,7 +265,8 @@ uv run python scripts/train_mgn.py \
 | `--seed` | `17` | Random seed for reproducibility |
 | `--resume` | off | Resume from latest checkpoint (requires `--run-name`) |
 | `--epochs` | from preset | Number of training epochs |
-| `--max-steps` | off | Cap optimizer steps (smoke tests) |
+| `--max-steps` | off | Cap total optimizer steps (smoke tests; resume-safe) |
+| `--save-every` | `200` | Checkpoint every N global steps |
 | `--save-every` | `200` | Checkpoint every N global steps |
 
 **Resume example:**
@@ -332,7 +336,8 @@ uv run python scripts/train_sae.py \
 | `--min-epochs` | `1` | Minimum epochs before early-stopping can trigger |
 | `--no-val` | off | Disable early-stopping; run fixed `--epochs` |
 | `--mgn-run` | same as `--run-name` | Use embeddings from a different run |
-| `--max-steps` | off | Cap optimizer steps (smoke tests) |
+| `--max-steps` | off | Cap total optimizer steps (smoke tests; resume-safe) |
+| `--save-every` | `200` | Checkpoint every N global steps |
 
 **Disable early-stopping (fixed epochs):**
 ```bash
@@ -353,10 +358,12 @@ uv run python scripts/train_sae.py \
 ```
 
 **Key behavior:** The SAE decoder rows (dictionary atoms) are re-normalized to
-unit L2 norm after every optimizer step. Embedding z-score normalization stats
-are computed over the **train subset only** and persisted to
-`embeddings/<run>/embedding_stats.npz` so analysis and validation reuse the
-identical transform.
+unit L2 norm after every optimizer step. Inputs are the raw frozen embeddings:
+the shared centering bias `b_dec` (initialized to the training-subset mean) is
+learned by the model, so no external z-score normalization file is written.
+Row mini-batches are shuffled across files and cover every embedding row once
+per epoch. Best-validation weights are saved to `best_val.pt` and selected by
+`analyze.py` / the notebook.
 
 ### `analyze.py` — Interpretability Analysis
 
@@ -397,10 +404,11 @@ target machine.
 |---|---|---|---|---|---|
 | `auto` | (resolved at runtime) | auto-detect | — | — | Auto-selects based on environment |
 | `colab` | `configs/hardware/colab.yaml` | T4 (default) | 25 | 128 | Google Colab (free tier) |
-| `desktop` | `configs/hardware/desktop.yaml` | CUDA | 50 | 256 | PC with dedicated GPU |
-| `macbook` | `configs/hardware/macbook.yaml` | MPS/CPU | 5 | 64 | Apple Silicon / laptop |
+| `desktop` | `configs/hardware/desktop.yaml` | CUDA | 50 | 128 | PC with dedicated GPU |
+| `macbook` | `configs/hardware/macbook.yaml` | MPS/CPU | 5 | 128 | Apple Silicon / laptop |
 
-All presets use MGN `hidden_dim: 128` and `message_passing_steps: 9` (paper spec).
+All presets use MGN `hidden_dim: 128`, `message_passing_steps: 9`,
+`mlp_layers: 3`, `history_frames: 6`, and SAE `batch_size: 128` (paper spec).
 
 ### Auto-detection
 
@@ -457,8 +465,10 @@ uv run python scripts/analyze.py           --run-name my-exp --split test
 **Requirements:**
 - `--resume` **requires** an explicit `--run-name`.
   Auto-generated names cannot be resumed because they are unique per run.
-- The resolved config must be compatible with the saved snapshot. Critical keys
-  (`mgn`, `sae`, `batch_size`) are compared.
+- The stage's resolved config must be compatible with its saved snapshot.
+  Only architecture/data-critical keys are compared (MGN dims/depth/MLP/
+  history frames; SAE expansion/`lambda_l1`), so epochs, patience, batch size,
+  etc. may be changed on resume.
 
 **Example:**
 ```bash
@@ -473,18 +483,23 @@ uv run python scripts/train_mgn.py --hardware desktop --run-name long-run --resu
 
 **Config mismatch error:**
 ```
-ValueError: Resume config mismatch for keys: mgn. Use a new --run-name for incompatible changes.
+ValueError: Resume config mismatch for keys: mgn.hidden_dim (was 128, now 64). Use a new --run-name for incompatible changes.
 ```
 This means the current config differs from the saved snapshot for a critical key.
 Fix: use a new `--run-name` for the changed config, or restore the original config.
 
 ### 7.3 Run Metadata
 
-Each run produces metadata files in `runs/<run-name>/`:
+Each run produces stage-scoped metadata files under `runs/<run-name>/<stage>/`
+and convenience copies at `runs/<run-name>/`:
 
-- **`resolved_config.yaml`** — The full resolved hardware config (preset + CLI overrides).
-- **`run_metadata.json`** — Timestamp, git commit, env info, args, and config snapshot.
+- **`<stage>/resolved_config.yaml`** — The resolved hardware config snapshot for
+  that stage (`mgn`, `extract`, `sae`, `analyze`), used by resume checks.
+- **`<stage>/run_metadata.json`** — Timestamp, git commit, env info, args, and
+  config snapshot for that stage.
 - **`analysis.json`** (analyze stage only) — Full analysis results.
+- TensorBoard logs are stage-scoped at `runs/<run-name>/tb/<stage>/`; pointing
+  TensorBoard at `runs/<run-name>/tb` shows all stages.
 
 Example `run_metadata.json`:
 ```json
@@ -807,11 +822,14 @@ pin_memory: true      # Pin memory for faster GPU transfer
 mgn:
   hidden_dim: 128     # MGN hidden dimension (paper spec)
   message_passing_steps: 9  # Number of message-passing steps (paper spec)
+  mlp_hidden: 128     # Update/encoder/decoder MLP hidden width
+  mlp_layers: 3       # Two hidden layers + output (paper §4.2)
+  history_frames: 6   # Velocity history frames (original MGN config)
   epochs: 50        # Default training epochs
 sae:
   expansion: 8        # SAE expansion factor (hidden = input_dim * 8)
   lambda_l1: 3.0e-4   # L1 sparsity penalty coefficient
-  batch_size: 256     # SAE training batch size
+  batch_size: 128     # SAE training batch size (paper spec)
   lr: 1.0e-4          # SAE learning rate
 ```
 
@@ -857,11 +875,11 @@ checkpoints/my-run/
 ├── epoch_0001.pt          # Periodic checkpoint (last 3 retained)
 ├── epoch_0010.pt
 ├── epoch_0050.pt          # Latest
-├── best.pt                # Best-loss checkpoint (MGN)
+├── best.pt                # Best validation-loss checkpoint (MGN)
 └── sae/
-    ├── epoch_0001.pt      # SAE periodic checkpoints
+    ├── epoch_0001.pt      # Resumable SAE checkpoints
     ├── epoch_0010.pt
-    ├── best.pt            # Best train-loss SAE checkpoint
+    ├── best.pt            # Selected SAE checkpoint alias
     └── best_val.pt        # Best validation-loss SAE checkpoint
 
 embeddings/my-run/
@@ -870,12 +888,16 @@ embeddings/my-run/
 │   ├── ex00000_fr0001.npy
 │   ├── ex00001_fr0000.npy
 │   └── ...
-├── embedding_stats.npz      # Per-feature mean/std (z-score normalization)
 
 runs/my-run/
-├── resolved_config.yaml     # Full resolved hardware config
-├── run_metadata.json        # Timestamp, git, env, args, config snapshot
-└── analysis.json            # Full analysis results (analyze stage)
+├── resolved_config.yaml     # Latest resolved hardware config (convenience copy)
+├── run_metadata.json        # Latest stage metadata (convenience copy)
+├── mgn/{resolved_config.yaml,run_metadata.json}
+├── extract/{resolved_config.yaml,run_metadata.json}
+├── sae/{resolved_config.yaml,run_metadata.json}
+├── analyze/{resolved_config.yaml,run_metadata.json}
+├── analysis.json            # Full analysis results (analyze stage)
+└── tb/<stage>/events.*      # Stage-scoped TensorBoard logs
 ```
 
 ### Checkpoint format
@@ -884,12 +906,16 @@ Each `.pt` checkpoint is a dict with:
 ```python
 {
     "global_step": 1200,      # Total optimizer steps
-    "epoch": 10,              # Current epoch
+    "next_epoch": 11,         # Resumable next epoch (1-based)
+    "next_sample_idx": 0,     # MGN: next frame sample within epoch
+    "next_batch_idx": 0,      # SAE: next batch within epoch
     "best_loss": 0.004567,    # Best training loss so far
-    "best_val": 0.005678,     # Best validation loss (SAE only)
+    "best_val": 0.005678,     # Best validation loss
+    "model_config": {...},    # MGN architecture (MGN checkpoints)
+    "sae_config": {...},      # SAE architecture (SAE checkpoints)
     "model_state": {...},     # PyTorch model state_dict
     "optimizer_state": {...}, # PyTorch optimizer state_dict
-    "rng": null,              # RNG state (reserved for future use)
+    "rng_state": {...},       # Torch/numpy/python/device RNG states
 }
 ```
 
@@ -897,9 +923,11 @@ Each `.pt` checkpoint is a dict with:
 
 - The last 3 periodic checkpoints are retained (`keep_last=3` in
   `src/utils/checkpoint.py`). Older ones are deleted.
-- `best.pt` is always kept (overwritten when a new best is found).
-- For SAE, `best_val.pt` is also kept (best validation-loss weights, restored
-  at the end of training per the paper).
+- MGN `best.pt` is overwritten only when validation loss improves; the final
+  checkpoint does not clobber it.
+- For SAE, `best_val.pt` (and `best.pt`) hold validation-selected weights;
+  `load_trained_sae` and `analyze.py` select them over the latest epoch
+  checkpoint, while `--resume` always continues from the latest epoch state.
 
 ---
 
@@ -949,12 +977,12 @@ is created with valid results.
 
 To see what config a run resolved to:
 ```bash
-cat runs/<run-name>/resolved_config.yaml
+cat runs/<run-name>/<stage>/resolved_config.yaml   # e.g. mgn, sae, analyze
 ```
 
 To see full run metadata (git commit, env, args):
 ```bash
-cat runs/<run-name>/run_metadata.json
+cat runs/<run-name>/<stage>/run_metadata.json
 ```
 
 ### Running the linter

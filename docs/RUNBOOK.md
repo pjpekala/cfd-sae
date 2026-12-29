@@ -247,7 +247,7 @@ uv run python scripts/train_mgn.py --hardware colab --run-name smoke-colab --epo
 # logs to runs/smoke-colab/tb; view: uv run tensorboard --logdir runs/smoke-colab/tb
 ```
 
-**Verify:** `checkpoints/myrun/best.pt` + `checkpoints/myrun/epoch_*.pt` (last 3 kept) + `runs/myrun/resolved_config.yaml` + `runs/myrun/run_metadata.json` + `runs/myrun/tb/events.*` (on Drive: `/content/drive/MyDrive/cfd-sae/runs/myrun/tb`). Resume validates `mgn/sae/batch_size` against snapshot — mismatch → new `--run-name`.
+**Verify:** `checkpoints/myrun/best.pt` + `checkpoints/myrun/epoch_*.pt` (last 3 kept) + `runs/myrun/mgn/resolved_config.yaml` + `runs/myrun/mgn/run_metadata.json` + `runs/myrun/tb/mgn/events.*` (on Drive: `/content/drive/MyDrive/cfd-sae/runs/myrun/tb`). Resume validates architecture/data-critical MGN keys against the stage snapshot — mismatch → new `--run-name`.
 
 **Local equivalent:** `uv run python scripts/train_mgn.py --hardware desktop --run-name myrun --epochs 50` (or `--hardware macbook`).
 
@@ -290,7 +290,7 @@ printf 'import subprocess; subprocess.run("cd /content/cfd-sae && uv run python 
 
 ## 6. Train SAE
 
-Decoder rows re-normalized to unit L2 each step. Z-score stats computed over **train subset only** → `embeddings/myrun/embedding_stats.npz`. Early-stop on held-out recon MSE (`--val-frac 0.1 --patience 5 --min-epochs 1`); `--no-val` disables.
+Encoder/decoder use the paper's shared centering bias `b_dec` (Eqs. 4-5); decoder rows re-normalized to unit L2 each step; loss is per-sample `||recon||_2^2 + lambda*||z||_1` (raw frozen embeddings, no external z-score file). Early-stop on held-out recon MSE (`--val-frac 0.1 --patience 5 --min-epochs 1`); `--no-val` disables and trains on all files.
 
 **Wrapper**
 
@@ -328,7 +328,7 @@ printf 'import subprocess; subprocess.run("cd /content/cfd-sae && uv run python 
 uv run python scripts/train_sae.py --hardware colab --run-name myrun --epochs 1 --max-steps 100 --no-val
 ```
 
-**Verify:** `checkpoints/myrun/sae/best.pt` + `checkpoints/myrun/sae/best_val.pt` + `embeddings/myrun/embedding_stats.npz` + `runs/myrun/tb/events.*` (on Drive).
+**Verify:** `checkpoints/myrun/sae/best.pt` + `checkpoints/myrun/sae/best_val.pt` + `runs/myrun/sae/resolved_config.yaml` + `runs/myrun/tb/sae/events.*` (on Drive).
 
 ---
 
@@ -467,16 +467,17 @@ Expected: no `FileNotFoundError`/`Resume mismatch`, and `runs/verify-smoke/analy
 ```
 checkpoints/myrun/best.pt              # MGN best
 checkpoints/myrun/epoch_*.pt           # last 3 periodic
-checkpoints/myrun/sae/best.pt          # SAE best train
-checkpoints/myrun/sae/best_val.pt      # SAE best val (restored at end)
+checkpoints/myrun/sae/best.pt          # SAE selected checkpoint alias
+checkpoints/myrun/sae/best_val.pt      # SAE best-val weights (selected by analyze)
 embeddings/myrun/test/ex*.npy          # [N,128] per frame
-embeddings/myrun/embedding_stats.npz   # train-only z-score mean/std
-runs/myrun/resolved_config.yaml
-runs/myrun/run_metadata.json
+runs/myrun/mgn/resolved_config.yaml    # stage-scoped snapshots/metadata
+runs/myrun/extract/resolved_config.yaml
+runs/myrun/sae/resolved_config.yaml
+runs/myrun/analyze/resolved_config.yaml
 runs/myrun/analysis.json
-runs/myrun/tb/events.*                 # TensorBoard logs (persistent on Drive)
+runs/myrun/tb/<stage>/events.*         # stage-scoped TensorBoard logs
 ```
-`cat runs/myrun/resolved_config.yaml` / `run_metadata.json` for reproducibility. `ls runs/myrun/tb` / `ls /content/drive/MyDrive/cfd-sae/runs/myrun/tb` for TB.
+Convenience copies also live at `runs/myrun/resolved_config.yaml` and `runs/myrun/run_metadata.json`. `ls runs/myrun/tb/<stage>` / `ls /content/drive/MyDrive/cfd-sae/runs/myrun/tb` for TB (TensorBoard given the parent `tb/` recursively shows all stages).
 
 ---
 

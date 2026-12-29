@@ -147,7 +147,7 @@ def get_env(
         sae_ckpt_dir=ckpt_root / resolved_run_name / "sae",
         embed_dir=embed_root / resolved_run_name,
         run_dir=run_root / resolved_run_name,
-        tb_dir=(run_root / resolved_run_name / "tb"),
+        tb_dir=(run_root / resolved_run_name / "tb" / _sanitize_token(stage, "run")),
         run_name=resolved_run_name,
         run_name_generated=run_name_generated,
         on_colab=on_colab,

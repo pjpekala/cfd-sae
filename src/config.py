@@ -78,10 +78,22 @@ def load_hardware_config(
     return config
 
 
-def write_resolved_config(env: Env, config: dict[str, Any]) -> Path:
-    output_path = env.run_dir / "resolved_config.yaml"
-    write_yaml(output_path, config)
-    return output_path
+def _stage_dir(run_dir: Path, stage: str) -> Path:
+    return run_dir / stage
+
+
+def write_resolved_config(env: Env, config: dict[str, Any], stage: str = "run") -> Path:
+    """Write the config snapshot for a stage.
+
+    Stage-scoped snapshot lives at ``runs/<run>/<stage>/resolved_config.yaml``
+    so later stages cannot overwrite the config a training stage resumes
+    against. A top-level ``runs/<run>/resolved_config.yaml`` copy is also
+    written for convenience/documentation compatibility.
+    """
+    stage_path = _stage_dir(env.run_dir, stage) / "resolved_config.yaml"
+    write_yaml(stage_path, config)
+    write_yaml(env.run_dir / "resolved_config.yaml", config)
+    return stage_path
 
 
 def write_run_metadata(
@@ -106,9 +118,10 @@ def write_run_metadata(
         "args": args,
         "config": config,
     }
-    output_path = env.run_dir / "run_metadata.json"
-    write_json(output_path, metadata)
-    return output_path
+    stage_path = _stage_dir(env.run_dir, stage) / "run_metadata.json"
+    write_json(stage_path, metadata)
+    write_json(env.run_dir / "run_metadata.json", metadata)
+    return stage_path
 
 
 def read_yaml(path: Path) -> dict[str, Any]:
@@ -120,20 +133,48 @@ def read_yaml(path: Path) -> dict[str, Any]:
     return data
 
 
+def _get_dotted(data: dict[str, Any], key: str) -> Any:
+    cur: Any = data
+    for part in key.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def read_stage_config(run_dir: Path, stage: str) -> dict[str, Any] | None:
+    """Read a stage's config snapshot (falls back to legacy top-level path)."""
+    stage_path = _stage_dir(run_dir, stage) / "resolved_config.yaml"
+    if stage_path.exists():
+        return read_yaml(stage_path)
+    legacy = run_dir / "resolved_config.yaml"
+    if legacy.exists():
+        return read_yaml(legacy)
+    return None
+
+
 def assert_resume_config_compatible(
     run_dir: Path,
     current_config: dict[str, Any],
-    critical_keys: tuple[str, ...] = ("mgn", "sae", "batch_size"),
+    stage: str,
+    critical_keys: tuple[str, ...],
 ) -> None:
-    snapshot = run_dir / "resolved_config.yaml"
-    if not snapshot.exists():
+    """Ensure a resumed run's architecture/data-critical config is unchanged.
+
+    ``critical_keys`` are dotted paths (e.g. ``"mgn.message_passing_steps"``).
+    Training-only knobs such as ``epochs`` or patience are intentionally not
+    compared, so runs can be extended on resume.
+    """
+    previous = read_stage_config(run_dir, stage)
+    if previous is None:
         return
 
-    previous = read_yaml(snapshot)
     mismatches: list[str] = []
     for key in critical_keys:
-        if previous.get(key) != current_config.get(key):
-            mismatches.append(key)
+        prev_val = _get_dotted(previous, key)
+        cur_val = _get_dotted(current_config, key)
+        if prev_val != cur_val:
+            mismatches.append(f"{key} (was {prev_val!r}, now {cur_val!r})")
 
     if mismatches:
         joined = ", ".join(mismatches)
