@@ -29,6 +29,15 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import torch
 
+from src.analysis import (
+    compute_salient_scores_incremental as _compute_scores_incremental,
+)
+from src.analysis import (
+    embedding_paths,
+    encode_arrays,
+    streaming_salient_scores,
+    top_dims,
+)
 from src.cli import add_common_args
 from src.config import load_hardware_config, write_resolved_config, write_run_metadata
 from src.env import get_env
@@ -54,25 +63,20 @@ def parse_args() -> argparse.Namespace:
         help="Number of embedding files per batch (RAM control). Defaults to hardware "
         "config analysis_batch_size.",
     )
+    parser.add_argument(
+        "--score-max-files",
+        type=int,
+        default=None,
+        help="Cap embedding files scored (smoke/debug); default: all files.",
+    )
     return parser.parse_args()
-
-
-def _embedding_paths(embed_dir: Path, split: str) -> list[Path]:
-    d = embed_dir / split
-    if not d.exists():
-        raise FileNotFoundError(f"No embeddings at {d}.")
-    paths = sorted(d.glob("*.npy"))
-    if not paths:
-        raise FileNotFoundError(f"No .npy in {d}.")
-    return paths
 
 
 def load_normalizer(embed_dir: Path) -> None:
     """Compatibility shim for the analysis notebook.
 
-    SAE training/analysis now operates on raw frozen embeddings (centering is
-    handled by the model's ``b_dec``), so there is no external embedding
-    normalizer to load.
+    SAE training/analysis operates on raw frozen embeddings (centering is
+    handled by the model's ``b_dec``), so there is no external normalizer.
     """
     return None
 
@@ -90,15 +94,14 @@ def load_all_codes_batch(
     Embeddings are fed raw to the SAE (no z-score normalization; the SAE's
     ``b_dec`` handles centering). Returns ``(code_batches, None)``.
     """
-    paths = _embedding_paths(embed_dir, split)
+    paths = embedding_paths(embed_dir, split)
     sae, _ = load_trained_sae(sae_run_dir)
     code_batches: list[np.ndarray] = []
     with torch.no_grad():
         for i in range(0, len(paths), batch_size):
             arrs = [np.load(p).astype("float32") for p in paths[i : i + batch_size]]
-            x = torch.as_tensor(np.concatenate(arrs, axis=0), dtype=torch.float32)
-            z = sae.encode(x)
-            code_batches.append(z.cpu().numpy())
+            z = encode_arrays(sae, np.concatenate(arrs, axis=0))
+            code_batches.append(z)
     return code_batches, None
 
 
@@ -107,57 +110,8 @@ def compute_salient_scores_incremental(
     entropy_bins: int = 50,
     bins: int | None = None,
 ) -> dict[str, np.ndarray]:
-    """Compute the three Table-1 scores from code batches.
-
-    Entropy uses per-latent global bin edges (min..max over all batches) so
-    histograms are comparable across batches. ``bins`` is an alias for
-    ``entropy_bins`` kept for notebook compatibility.
-    """
-    if not code_batches:
-        raise ValueError("code_batches is empty")
-    n_bins = int(bins if bins is not None else entropy_bins)
-    if n_bins < 1:
-        raise ValueError(f"entropy bins must be >= 1, got {n_bins}")
-    n_latents = int(code_batches[0].shape[1])
-    n_samples = 0
-    sum_z = np.zeros(n_latents, dtype=np.float64)
-    sum_z_sq = np.zeros(n_latents, dtype=np.float64)
-    sum_abs = np.zeros(n_latents, dtype=np.float64)
-    z_min = np.full(n_latents, np.inf, dtype=np.float64)
-    z_max = np.full(n_latents, -np.inf, dtype=np.float64)
-
-    for z_batch in code_batches:
-        zb = np.asarray(z_batch, dtype=np.float64)
-        n_samples += zb.shape[0]
-        sum_z += zb.sum(axis=0)
-        sum_z_sq += (zb**2).sum(axis=0)
-        sum_abs += np.abs(zb).sum(axis=0)
-        z_min = np.minimum(z_min, zb.min(axis=0))
-        z_max = np.maximum(z_max, zb.max(axis=0))
-
-    if n_samples == 0:
-        raise ValueError("No samples in code_batches")
-
-    variance = sum_z_sq / n_samples - (sum_z / n_samples) ** 2
-    mean_abs = sum_abs / n_samples
-
-    hist_accum = np.zeros((n_latents, n_bins), dtype=np.int64)
-    for z_batch in code_batches:
-        zb = np.asarray(z_batch, dtype=np.float64)
-        for d in range(n_latents):
-            lo, hi = float(z_min[d]), float(z_max[d])
-            if hi <= lo:
-                continue
-            hist, _ = np.histogram(zb[:, d], bins=n_bins, range=(lo, hi))
-            hist_accum[d] += hist
-
-    ent = np.zeros(n_latents, dtype=np.float64)
-    for d in range(n_latents):
-        p = hist_accum[d].astype(np.float64) / n_samples
-        p = p[p > 0]
-        ent[d] = -(p * np.log(p)).sum()
-
-    return {"variance": variance, "mean_abs": mean_abs, "entropy": ent}
+    """Notebook-compatible wrapper around ``src.analysis`` Table-1 scores."""
+    return _compute_scores_incremental(code_batches, entropy_bins=entropy_bins, bins=bins)
 
 
 def main() -> None:
@@ -183,7 +137,7 @@ def main() -> None:
         ) from exc
 
     embed_dir = env.embed_root / (args.mgn_run or env.run_name)
-    all_paths = _embedding_paths(embed_dir, args.split)
+    all_paths = embedding_paths(embed_dir, args.split)
     first = np.load(all_paths[0], mmap_mode="r")
     input_dim = int(first.shape[1])
     if input_dim != sae.cfg.input_dim:
@@ -197,66 +151,29 @@ def main() -> None:
         f"input_dim={input_dim} n_latents={n_latents} expansion={sae.cfg.expansion}"
     )
 
-    # Pass 1: reconstruction metrics, variance/mean-abs accumulators, and
-    # per-latent min/max for globally consistent entropy bin edges.
-    n_samples = 0
-    total_mse = 0.0
-    total_l1 = 0.0
-    total_inactive = 0.0
-    sum_z = np.zeros(n_latents, dtype=np.float64)
-    sum_z_sq = np.zeros(n_latents, dtype=np.float64)
-    sum_abs = np.zeros(n_latents, dtype=np.float64)
-    z_min = np.full(n_latents, np.inf, dtype=np.float64)
-    z_max = np.full(n_latents, -np.inf, dtype=np.float64)
-
-    with torch.no_grad():
-        for i in range(0, len(all_paths), args.batch_size):
-            arrs = [np.load(p).astype("float32") for p in all_paths[i : i + args.batch_size]]
-            x = torch.as_tensor(np.concatenate(arrs, axis=0), dtype=torch.float32)
-            recon, z = sae(x)
-            z_np = z.cpu().numpy().astype(np.float64)
-            m_b = x.shape[0]
-            n_samples += m_b
-            total_mse += float(((recon - x) ** 2).mean().item()) * m_b
-            total_l1 += float(z.abs().mean().item()) * m_b
-            total_inactive += float((z.abs() < 1e-3).float().mean().item()) * m_b
-            sum_z += z_np.sum(axis=0)
-            sum_z_sq += (z_np**2).sum(axis=0)
-            sum_abs += np.abs(z_np).sum(axis=0)
-            z_min = np.minimum(z_min, z_np.min(axis=0))
-            z_max = np.maximum(z_max, z_np.max(axis=0))
-
-    recon_mse = total_mse / n_samples
-    l1_mean = total_l1 / n_samples
-    frac_inactive = total_inactive / n_samples
-    variance = sum_z_sq / n_samples - (sum_z / n_samples) ** 2
-    mean_abs = sum_abs / n_samples
-
-    # Pass 2: entropy with per-latent global edges (lo..hi across ALL samples).
-    hist_accum = np.zeros((n_latents, args.entropy_bins), dtype=np.int64)
-    with torch.no_grad():
-        for i in range(0, len(all_paths), args.batch_size):
-            arrs = [np.load(p).astype("float32") for p in all_paths[i : i + args.batch_size]]
-            x = torch.as_tensor(np.concatenate(arrs, axis=0), dtype=torch.float32)
-            z_np = sae.encode(x).cpu().numpy().astype(np.float64)
-            for d in range(n_latents):
-                lo, hi = float(z_min[d]), float(z_max[d])
-                if hi <= lo:
-                    continue
-                hist, _ = np.histogram(z_np[:, d], bins=args.entropy_bins, range=(lo, hi))
-                hist_accum[d] += hist
-
-    ent = np.zeros(n_latents, dtype=np.float64)
-    for d in range(n_latents):
-        p = hist_accum[d].astype(np.float64) / n_samples
-        p = p[p > 0]
-        ent[d] = -(p * np.log(p)).sum()
-
-    scores = {"variance": variance, "mean_abs": mean_abs, "entropy": ent}
-    top_k_idx: dict[str, list[int]] = {}
-    for name, s in scores.items():
-        order = np.argsort(-s)[: args.top_k]
-        top_k_idx[name] = [int(i) for i in order]
+    n_files = len(all_paths)
+    progress_every = max(1, n_files // 20) if n_files >= 20 else None
+    score_info = streaming_salient_scores(
+        all_paths,
+        sae,
+        entropy_bins=args.entropy_bins,
+        group_files=args.batch_size,
+        max_files=args.score_max_files,
+        progress_every=progress_every,
+    )
+    n_samples = int(score_info["n_rows"])
+    recon_mse = float(score_info.get("recon_mse", 0.0))
+    l1_mean = float(score_info["mean_l1"])
+    frac_inactive = float(score_info["frac_inactive"])
+    scores = {
+        "variance": np.asarray(score_info["variance"], dtype=np.float64),
+        "mean_abs": np.asarray(score_info["mean_abs"], dtype=np.float64),
+        "entropy": np.asarray(score_info["entropy"], dtype=np.float64),
+    }
+    ranked = top_dims(scores, args.top_k)
+    top_k_idx: dict[str, list[int]] = {
+        name: [int(i) for i in ranked[name]] for name in ("variance", "mean_abs", "entropy")
+    }
 
     results = {
         "split": args.split,

@@ -114,22 +114,64 @@ fidelity; Phase 2 records the remaining paper analyses to implement afterward.
 
 ---
 
-## Phase 2 — Remaining paper analyses (to do after Phase 1)
+## Phase 2 — Paper experimental analyses (implemented)
 
 These are not silent bugs in the existing four stages, but are needed to
-reproduce the paper's experimental section. Implement after Phase 1 lands.
+reproduce the paper's experimental section. Implemented on top of the Phase 1
+raw-embedding pipeline; all scripts accept `--hardware`, `--run-name`,
+`--base-dir`, and `--mgn-run` and write stage-scoped metadata.
 
-- [ ] Global vs time-local Top-K saliency (§4.4): per-snapshot scores
-      `s_d(t)` alongside pooled global scores `s_d^G`.
-- [ ] Jaccard similarity `J(t)` between global and time-local Top-K sets (§5.1,
-      Eq. 8) and plotting.
-- [ ] Mesh-space visualization of aggregated latent activity: top-η nodes from
-      `a_{i,t} = Σ_{d∈K} z_{i,t}^{(d)}` (§4.5, §5.2) at multiple budgets η.
-- [ ] Mesh-space visualization of individual latent activities (§5.3):
-      per-dimension top-η node footprints across snapshots.
-- [ ] Vortex-alignment evaluation (§5.4, Table 2): top-10% vorticity ground
-      truth (Holmén et al. method), precision/recall/F1/Jaccard over time for
-      SAE variance/mean-abs/entropy vs embedding-norm, PCA, and random
-      baselines.
-- [ ] Optional: reuse/verify `scripts/vortex_eval.py` / `scripts/mesh_viz.py`
-      from `orx/*` branches if correct, rather than reimplementing.
+### Shared streaming analysis (`src/analysis.py`)
+
+- [x] Added shared streaming helpers over raw frozen embeddings (no external
+      normalizer; SAE `b_dec` handles centering): embedding discovery/indexing,
+      bounded-row encoding, global Table-1 scores, per-snapshot scores,
+      Top-K/eta selection, Jaccard/overlap metrics, mesh vorticity, selective
+      TFRecord example loading, and PCA baseline fitting.
+- [x] Kept `scripts/analyze.py` notebook helpers (`load_all_codes_batch`,
+      `compute_salient_scores_incremental`, `load_normalizer` no-op shim)
+      compatible with the new architecture.
+
+### Global vs time-local Top-K and Jaccard (`scripts/temporal_analysis.py`)
+
+- [x] Global Top-K per metric from `runs/<run>/analysis.json` (streaming
+      fallback when absent or split mismatch) and per-snapshot scores
+      `s_d(t) = g({z_{i,t}^{(d)}}_i)` (§4.4).
+- [x] Jaccard similarity `J(t) = |K^G ∩ K_t^T| / |K^G ∪ K_t^T|` (Eq. 8),
+      averaged over snapshots, saved with per-snapshot score arrays and
+      Figure-1-style plot `runs/<run>/figures/fig1_jaccard_k<K>_ex<example>.png`.
+
+### Mesh-space visualization (`scripts/mesh_viz.py`)
+
+- [x] Aggregated latent activity (§4.5, §5.2): top-η nodes from
+      `a_{i,t} = Σ_{d∈K^G} z_{i,t}^{(d)}` at paper budgets η = 20/85/300 across
+      snapshots; writes `fig2_<metric>_topK<K>_ex<example>.png`.
+- [x] Individual latent footprints (§5.3): three representative dimensions from
+      the mean-absolute Top-10 across snapshots at η = 100; writes
+      `fig3_meanabs_eta<eta>_ex<example>.png`. Only requested frames are held
+      in memory.
+- [x] Added mesh top-η panel helper and Jaccard plot helper in
+      `src/visualize.py`.
+
+### Vortex-alignment evaluation (`scripts/vortex_eval.py`)
+
+- [x] Top-10% nodal vorticity ground truth using exact linear-triangle curl on
+      signed area with area-weighted nodal averaging (orientation-invariant),
+      matching the paper's mesh-gradient/curl protocol (§5.4).
+- [x] Precision/recall/F1/Jaccard over time for SAE variance / mean-abs /
+      entropy aggregated activations vs embedding-norm, PCA
+      (`m = floor(K / κ)`, centered basis), and seeded random baselines.
+- [x] Outputs `runs/<run>/vortex_eval.json` with means/std and optional
+      multi-example aggregation.
+
+### Tests / verification
+
+- [x] Unit tests (`tests/test_phase2_analysis.py`): snapshot scores vs
+      brute force, Jaccard/overlap, top-eta tie handling, streaming vs
+      incremental global scores, `analysis.json` reuse/fallback, vorticity
+      solid-body rotation/orientation invariance, PCA axis recovery, visual
+      helper rendering.
+- [x] Synthetic Phase 2 end-to-end smoke on the local smoke run:
+      `analyze` → `temporal_analysis` → `mesh_viz` → `vortex_eval` produced
+      JSON/NPZ/PNG artifacts and stage-scoped config/metadata.
+- [x] `ruff check` clean on changed files.

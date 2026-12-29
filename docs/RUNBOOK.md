@@ -2,13 +2,17 @@
 
 > **Use this as the ordered checklist.** Deep flag tables, hardware YAML, and troubleshooting live in [HOWTO.md](HOWTO.md) §§5-8 and [README.md](../README.md). Same pipeline works locally with `uv run` — only the `hardware` preset and `--base-dir` change.
 
-Four stages chain on one `--run-name` (e.g. `myrun`). Artifacts survive VM teardown on **Drive** at `/content/drive/MyDrive/cfd-sae/` and can be pulled locally on demand.
+All stages chain on one `--run-name` (e.g. `myrun`). Artifacts survive VM teardown on **Drive** at `/content/drive/MyDrive/cfd-sae/` and can be pulled locally on demand.
 
 ```
 train_mgn (MGN next-frame, hidden 128, 9 message passes, colab epochs 25)
   → extract_embeddings (frozen h_i, paper uses split test)
     → train_sae (Linear→ReLU encoder, unit-L2 decoder, recon+lambda*L1, early-stop on val)
-      → analyze (Top-K Variance/MeanAbs/Entropy) → 05_analysis.ipynb (interactive)
+      → analyze (Top-K Variance/MeanAbs/Entropy)
+        → temporal_analysis (global vs time-local Top-K + Jaccard, Fig. 1)
+        → mesh_viz (aggregated + individual latent footprints, Figs 2-3)
+        → vortex_eval (vortex-alignment baselines, Table 2)
+          → 05_analysis.ipynb (interactive)
 ```
 
 For every step this runbook shows three equivalent ways to run it:
@@ -365,6 +369,49 @@ printf 'import subprocess; subprocess.run("cd /content/cfd-sae && uv run python 
 
 ---
 
+## 7b. Phase 2 Paper Analyses (CLI)
+
+Run after `analyze` on the same `--run-name`; each reuses
+`runs/myrun/analysis.json` for global Top-K dims (streaming fallback if absent).
+
+**Wrapper**
+
+```bash
+# Fig. 1: global vs time-local Top-K Jaccard J(t)
+bash scripts/colab.sh run temporal_analysis --run-name myrun --split test --example 0 --top-k 50
+
+# Figs 2-3: mesh-space aggregated + individual latent visualisations
+bash scripts/colab.sh run mesh_viz --run-name myrun --split test --example 0 --top-k 50
+
+# Table 2: vortex-alignment evaluation (SAE vs embedding-norm / PCA / random)
+bash scripts/colab.sh run vortex_eval --run-name myrun --split test --example 0 --top-k 50
+```
+
+**Interactive shell**
+
+```bash
+colab console -s cfd
+# inside VM:
+cd /content/cfd-sae
+uv run python scripts/temporal_analysis.py --hardware colab --run-name myrun --split test --example 0 --top-k 50
+uv run python scripts/mesh_viz.py --hardware colab --run-name myrun --split test --example 0 --top-k 50
+uv run python scripts/vortex_eval.py --hardware colab --run-name myrun --split test --example 0 --top-k 50
+exit
+```
+
+**Local:** replace `--hardware colab` with `--hardware auto`.
+
+**Verify outputs on Drive (`runs/myrun/`):**
+
+- `temporal_analysis.json` + `temporal_scores_ex00000.npz` + `figures/fig1_jaccard_k50_ex0.png`
+- `mesh_viz_summary.json` + `figures/fig2_variance_topK50_ex0.png` + `figures/fig3_meanabs_eta100_ex0.png`
+- `vortex_eval.json` (per-method precision/recall/F1/Jaccard means + stds)
+
+Optional smoke caps: add `--max-frames 4` to `temporal_analysis`/`vortex_eval`,
+or `--frames 0,1 --etas 2,4 --fig3-eta 2` to `mesh_viz`.
+
+---
+
 ## 8. Notebook — `notebooks/05_analysis.ipynb` (interactive, no training)
 
 Loads an **existing** run's SAE checkpoint + embeddings from `embeddings/myrun/test` and `checkpoints/myrun/sae`.
@@ -379,7 +426,7 @@ Loads an **existing** run's SAE checkpoint + embeddings from `embeddings/myrun/t
 1. Cell 1 Setup — imports `src/visualize`, `scripts.analyze`, `src.data.cylinder_flow`; prints `setup OK`.
 2. Cell 2 Load a run — set widgets `run_name='myrun'`, `split='test'` → `load_all_codes` → `salient_scores(bins=50)` → prints `variance/mean_abs/entropy max/mean`.
 3. Cell 3 Top-K bars — `top_latents_bar` for 3 scores (Top-20).
-4. Cells 4-5 Interactive latent — slider `0..hidden-1` → `latent_histogram` + `spatial_scatter` of most-activated frame (node color = latent activation). Reuses `src/utils/checkpoint.py:load_latest` and `scripts/analyze.py:load_normalizer`.
+4. Cells 4-5 Interactive latent — slider `0..hidden-1` → `latent_histogram` + `spatial_scatter` of most-activated frame (node color = latent activation). Reuses `src/utils/checkpoint.py:load_latest` and `scripts/analyze.py:load_all_codes_batch` (raw embeddings; no external normalizer).
 
 Needs `ipywidgets` (dev dep via `uv sync`). `get_env(hardware='auto')` resolves to `colab` on VM, `macbook` on Darwin, `desktop` elsewhere.
 
@@ -455,10 +502,13 @@ uv run python scripts/train_mgn.py --hardware colab --run-name verify-smoke --ep
 uv run python scripts/extract_embeddings.py --hardware colab --run-name verify-smoke --split test --max-examples 10
 uv run python scripts/train_sae.py --hardware colab --run-name verify-smoke --epochs 1 --max-steps 100 --no-val
 uv run python scripts/analyze.py --hardware colab --run-name verify-smoke --split test --top-k 5
+uv run python scripts/temporal_analysis.py --hardware colab --run-name verify-smoke --split test --example 0 --top-k 5 --max-frames 4
+uv run python scripts/mesh_viz.py --hardware colab --run-name verify-smoke --split test --example 0 --top-k 5 --frames 0,1 --etas 2,4 --fig3-eta 2
+uv run python scripts/vortex_eval.py --hardware colab --run-name verify-smoke --split test --example 0 --top-k 5 --max-frames 4
 # or via wrapper: bash scripts/colab.sh run train_mgn --run-name verify-smoke --epochs 1 --max-steps 50 && ...
 ```
 
-Expected: no `FileNotFoundError`/`Resume mismatch`, and `runs/verify-smoke/analysis.json` with `recon_mse`, `top_k_latents`.
+Expected: no `FileNotFoundError`/`Resume mismatch`, and `runs/verify-smoke/` contains `analysis.json` (with `recon_mse`, `top_k_latents`), `temporal_analysis.json`, `mesh_viz_summary.json`, `vortex_eval.json`, and `figures/*.png`.
 
 ---
 
@@ -475,6 +525,16 @@ runs/myrun/extract/resolved_config.yaml
 runs/myrun/sae/resolved_config.yaml
 runs/myrun/analyze/resolved_config.yaml
 runs/myrun/analysis.json
+runs/myrun/temporal_analysis/resolved_config.yaml
+runs/myrun/temporal_analysis.json
+runs/myrun/temporal_scores_ex00000.npz
+runs/myrun/mesh_viz/resolved_config.yaml
+runs/myrun/mesh_viz_summary.json
+runs/myrun/vortex_eval/resolved_config.yaml
+runs/myrun/vortex_eval.json
+runs/myrun/figures/fig1_jaccard_k50_ex0.png
+runs/myrun/figures/fig2_variance_topK50_ex0.png
+runs/myrun/figures/fig3_meanabs_eta100_ex0.png
 runs/myrun/tb/<stage>/events.*         # stage-scoped TensorBoard logs
 ```
 Convenience copies also live at `runs/myrun/resolved_config.yaml` and `runs/myrun/run_metadata.json`. `ls runs/myrun/tb/<stage>` / `ls /content/drive/MyDrive/cfd-sae/runs/myrun/tb` for TB (TensorBoard given the parent `tb/` recursively shows all stages).
@@ -490,9 +550,40 @@ uv run python scripts/train_mgn.py --hardware macbook --run-name myrun --epochs 
 uv run python scripts/extract_embeddings.py --hardware macbook --run-name myrun --split test
 uv run python scripts/train_sae.py --hardware macbook --run-name myrun --epochs 50
 uv run python scripts/analyze.py --hardware macbook --run-name myrun --split test
+uv run python scripts/temporal_analysis.py --hardware macbook --run-name myrun --split test --example 0
+uv run python scripts/mesh_viz.py --hardware macbook --run-name myrun --split test --example 0
+uv run python scripts/vortex_eval.py --hardware macbook --run-name myrun --split test --example 0
 ```
 
 Hardware auto-resolves `colab` in Colab, `macbook` on Darwin, `desktop` otherwise. Override storage: `--base-dir /mnt/fast-ssd/cfd-sae`.
+
+---
+
+## Kaggle (alternative remote GPU)
+
+Kaggle notebooks provide a CUDA GPU and persistent `/kaggle/working`; store all
+artifacts there via `--base-dir` (the Colab Drive default does not apply).
+In a Kaggle notebook cell:
+
+```bash
+!git clone <repo-url> /kaggle/working/cfd-sae
+%cd /kaggle/working/cfd-sae
+!curl -LsSf https://astral.sh/uv/install.sh | sh
+!export PATH="$HOME/.local/bin:$PATH" && uv sync
+# Put train/valid/test.tfrecord under /kaggle/working/cfd-sae/data (or symlink
+# them from an attached /kaggle/input dataset), then:
+!uv run python scripts/train_mgn.py --hardware colab --base-dir /kaggle/working/cfd-sae --run-name myrun --epochs 25
+!uv run python scripts/extract_embeddings.py --hardware colab --base-dir /kaggle/working/cfd-sae --run-name myrun --split test
+!uv run python scripts/train_sae.py --hardware colab --base-dir /kaggle/working/cfd-sae --run-name myrun --epochs 25
+!uv run python scripts/analyze.py --hardware colab --base-dir /kaggle/working/cfd-sae --run-name myrun --split test --top-k 50
+!uv run python scripts/temporal_analysis.py --hardware colab --base-dir /kaggle/working/cfd-sae --run-name myrun --split test --example 0 --top-k 50
+!uv run python scripts/mesh_viz.py --hardware colab --base-dir /kaggle/working/cfd-sae --run-name myrun --split test --example 0 --top-k 50
+!uv run python scripts/vortex_eval.py --hardware colab --base-dir /kaggle/working/cfd-sae --run-name myrun --split test --example 0 --top-k 50
+```
+
+Chain the same commands in order, keeping the same `--run-name` and
+`--base-dir`. In a real Kaggle session, persist `/kaggle/working` between runs or
+save it as a Kaggle notebook output/dataset.
 
 ---
 

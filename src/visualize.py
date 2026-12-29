@@ -122,3 +122,79 @@ def recon_error_bar(
     ax.set_title(title)
     fig.tight_layout()
     return fig
+
+
+def mesh_top_eta_panel(
+    ax,
+    positions: "np.ndarray",
+    cells: "np.ndarray | None",
+    node_scores: "np.ndarray",
+    eta: int,
+    title: str | None = None,
+):
+    """Draw a mesh panel with the top-``eta`` nodes highlighted (paper Figs 2/3).
+
+    Grey triangular wireframe (or a light node cloud if cells are unavailable)
+    with red markers on the ``eta`` highest-scoring nodes.
+    """
+    assert plt is not None and np is not None
+    pos = np.asarray(positions)
+    scores = np.asarray(node_scores)
+    if cells is not None and len(cells):
+        ax.triplot(pos[:, 0], pos[:, 1], np.asarray(cells), color="0.85", lw=0.3)
+    else:
+        ax.scatter(pos[:, 0], pos[:, 1], c="0.85", s=3, lw=0)
+    n_pick = max(0, min(int(eta), scores.shape[0]))
+    order = np.argsort(-scores, kind="stable")[:n_pick]
+    ax.scatter(
+        pos[order, 0],
+        pos[order, 1],
+        c="red",
+        s=14,
+        lw=0,
+        label=f"top-{n_pick}",
+    )
+    ax.set_aspect("equal")
+    ax.set_xlabel("x")
+    ax.set_ylabel("y")
+    ax.set_title(title or f"Top-{n_pick} nodes", fontsize=9)
+    ax.legend(loc="upper right", fontsize=6)
+
+
+def mesh_top_eta(
+    positions: "np.ndarray",
+    cells: "np.ndarray | None",
+    node_scores: "np.ndarray",
+    eta: int,
+    title: str | None = None,
+) -> "plt.Figure":
+    """Single-figure wrapper around :func:`mesh_top_eta_panel`."""
+    assert plt is not None and np is not None
+    fig = _fig()
+    ax = fig.gca()
+    mesh_top_eta_panel(ax, positions, cells, node_scores, eta, title)
+    fig.tight_layout()
+    return fig
+
+
+def jaccard_plot(
+    jaccard_by_metric: Mapping[str, Sequence[float]],
+    frames: Sequence[int] | None = None,
+    title: str = "Global vs time-local Top-K Jaccard similarity",
+) -> "plt.Figure":
+    """Plot J(t) (paper Eq. 8, Fig. 1) for one or more ranking metrics."""
+    assert plt is not None and np is not None
+    fig = _fig()
+    ax = fig.gca()
+    for name, values in jaccard_by_metric.items():
+        vals = np.asarray(values, dtype=np.float64)
+        x = np.asarray(frames) if frames is not None else np.arange(len(vals))
+        ax.plot(x, vals, label=name, lw=1.4)
+    ax.set_xlabel("snapshot t")
+    ax.set_ylabel("Jaccard J(t)")
+    ax.set_ylim(0.0, 1.0)
+    ax.set_title(title)
+    ax.legend()
+    ax.grid(alpha=0.25)
+    fig.tight_layout()
+    return fig

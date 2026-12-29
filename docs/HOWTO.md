@@ -31,19 +31,23 @@ XAI workshop). It is designed to be **colab-first, resumable, and reproducible**
 
 ## 1. What Is CFD-SAE?
 
-CFD-SAE is a four-stage pipeline that trains a neural model on fluid dynamics
-data and then interprets what the model has learned using a sparse autoencoder:
+CFD-SAE is a pipeline that trains a neural model on fluid dynamics data and
+then interprets what the model has learned using a sparse autoencoder:
 
 ```
-┌─────────────┐     ┌──────────────────┐     ┌─────────────┐     ┌──────────┐
-│  train_mgn  │ ──▶ │ extract_embeddings│ ──▶ │  train_sae  │ ──▶ │ analyze  │
-│             │     │                  │     │             │     │          │
-│ Train a     │     │ Run the trained  │     │ Train an    │     │ Compute  │
-│ MeshGraphNet│     │ MGN over a data  │     │ SAE on the  │     │ Top-K    │
-│ on cylinder │     │ split and save   │     │ frozen node │     │ salient  │
-│ flow data   │     │ pre-decoder      │     │ embeddings  │     │ latents  │
-│             │     │ embeddings h_i   │     │             │     │          │
-└─────────────┘     └──────────────────┘     └─────────────┘     └──────────┘
+┌─────────────┐   ┌──────────────────┐   ┌─────────────┐   ┌──────────┐
+│  train_mgn  │──▶│ extract_embeddings│──▶│  train_sae  │──▶│ analyze  │
+│             │   │                  │   │             │   │          │
+│ Train a     │   │ Run the trained  │   │ Train an    │   │ Compute  │
+│ MeshGraphNet│   │ MGN over a data  │   │ SAE on the  │   │ Top-K    │
+│ on cylinder │   │ split and save   │   │ frozen node │   │ salient  │
+│ flow data   │   │ pre-decoder      │   │ embeddings  │   │ latents  │
+│             │   │ embeddings h_i   │   │             │   │          │
+└─────────────┘   └──────────────────┘   └─────────────┘   └────┬─────┘
+                                                               │
+                    ┌──────────────────────────────┬───────────┴──────────┐
+                    ▼                              ▼                      ▼
+        temporal_analysis (Figs 1)       mesh_viz (Figs 2-3)     vortex_eval (Table 2)
 ```
 
 **Stage 1 — `train_mgn.py`**: Trains a MeshGraphNet to predict the next frame of
@@ -68,7 +72,19 @@ computes interpretability diagnostics: reconstruction MSE, mean L1 of codes,
 fraction of inactive latents, and Top-K salient latents ranked by three
 Table-1 scores (Variance, MeanAbs, Entropy).
 
-All four stages chain on a shared `--run-name` so artifacts line up across stages.
+**Stage 5 — `temporal_analysis.py`**: Computes per-snapshot Top-K sets and the
+Jaccard similarity `J(t)` against the global Top-K set (paper §4.4, §5.1,
+Eq. 8), saving JSON/NPZ plus the Figure-1-style plot.
+
+**Stage 6 — `mesh_viz.py`**: Produces paper Figures 2-3: aggregated Top-K
+latent activity at multiple node budgets η (20/85/300) and individual
+representative-latent footprints (mean-abs Top-10, η = 100) on the mesh.
+
+**Stage 7 — `vortex_eval.py`**: Runs the Table-2 vortex-alignment evaluation:
+top-10% vorticity nodes as ground truth, comparing SAE Variance/MeanAbs/Entropy
+aggregated activations against embedding-norm, PCA, and random baselines.
+
+All stages chain on a shared `--run-name` so artifacts line up across stages.
 
 ---
 
@@ -240,6 +256,30 @@ uv run python scripts/analyze.py \
 
 The full analysis is saved to `runs/smoke-run/analysis.json`.
 
+### Step 6: Run paper-fidelity analyses (Phase 2)
+
+These reuse `analysis.json` when present and otherwise recompute global Top-K
+dims streaming from the embeddings; all outputs are saved under
+`runs/<run-name>/`.
+
+```bash
+# Global vs time-local Top-K + Jaccard J(t) (paper Fig. 1)
+uv run python scripts/temporal_analysis.py --hardware macbook --run-name smoke-run \
+    --split test --example 0 --top-k 50
+
+# Mesh visualisations: aggregated activity (Fig. 2) + individual dims (Fig. 3)
+uv run python scripts/mesh_viz.py --hardware macbook --run-name smoke-run \
+    --split test --example 0 --metric variance --top-k 50 --etas 20,85,300
+
+# Table-2 vortex-alignment evaluation
+uv run python scripts/vortex_eval.py --hardware macbook --run-name smoke-run \
+    --split test --example 0 --top-k 50
+```
+
+Outputs: `temporal_analysis.json`, `temporal_scores_ex<example>.npz`,
+`mesh_viz_summary.json`, `vortex_eval.json`, and PNG figures under
+`runs/<run-name>/figures/`.
+
 ---
 
 ## 5. Pipeline Stages
@@ -392,6 +432,97 @@ uv run python scripts/analyze.py \
 - `top_k_latents` — top-K latent indices per score
 - `score_variance_topk`, `score_meanabs_topk`, `score_entropy_topk` — score values
 
+### `temporal_analysis.py` — Global vs Time-Local Top-K (Figs 1, §4.4–5.1)
+
+For one test example, computes global Top-K latent sets `K^G` (from
+`analysis.json`, or streaming over the split when absent/short) and
+per-snapshot Top-K sets `K_t^T` from `s_d(t) = g({z_{i,t}^{(d)}}_i)` for each
+Table-1 score. Saves `J(t) = |K^G ∩ K_t^T| / |K^G ∪ K_t^T|` (Eq. 8).
+
+```bash
+uv run python scripts/temporal_analysis.py --hardware colab --run-name myrun \
+    --split test --example 0 --top-k 50
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--split` | `test` | Split containing embeddings/examples |
+| `--example` | `0` | Example index to evaluate over its frames |
+| `--top-k` | `50` | Number of global/time-local salient latent dims |
+| `--metrics` | `variance,mean_abs,entropy` | Comma-separated Table-1 metrics |
+| `--entropy-bins` | `50` | Histogram bins for per-snapshot entropy |
+| `--max-frames` | off | Cap evaluated snapshots (smoke/debug) |
+| `--mgn-run` | same as `--run-name` | Embedding run to read |
+| `--batch-size` | preset `analysis_batch_size` | Embedding files per streaming group |
+| `--score-max-files` | off | Cap embedding files when recomputing global scores |
+| `--no-save-scores` | off | Skip writing `temporal_scores_ex*.npz` |
+
+**Outputs:** `runs/<run-name>/temporal_analysis.json` (global Top-K, per-frame
+`jaccard`, `mean_jaccard`/`std_jaccard`), `temporal_scores_ex<example>.npz`
+(per-snapshot scores `[T, hidden]`), and
+`figures/fig1_jaccard_k<K>_ex<example>.png`.
+
+### `mesh_viz.py` — Mesh-Space Latent Visualisation (Figs 2–3, §4.5, §5.2–5.3)
+
+Figure 2 highlights the top-η nodes by aggregated activity
+`a_{i,t} = Σ_{d∈K^G} z_{i,t}^{(d)}` for the selected metric's global Top-K dims
+at multiple η budgets (paper: 20, 85, 300). Figure 3 renders three
+representative dims from the mean-absolute Top-10 across snapshots at η = 100.
+Only the requested frames are encoded.
+
+```bash
+uv run python scripts/mesh_viz.py --hardware colab --run-name myrun \
+    --split test --example 0 --metric variance --top-k 50 \
+    --etas 20,85,300 --frames 50,149,299,449
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--split` | `test` | Split for embeddings/examples |
+| `--example` | `0` | Example mesh/frames to draw |
+| `--metric` | `variance` | Global Top-K ranking metric for Fig. 2 |
+| `--top-k` | `50` | Number of globally salient dims |
+| `--etas` | `20,85,300` | Comma-separated top-η node budgets |
+| `--frames` | `50,149,299,449` | Frame indices (filtered to available) |
+| `--fig3-eta` | `100` | Top-η node budget for Fig. 3 |
+| `--fig3-n-dims` | `3` | Representative dims from mean-abs Top-10 |
+| `--fig3-dims` | off | Explicit latent indices for Fig. 3 |
+| `--no-fig3` | off | Skip Figure 3 |
+| `--mgn-run` | same as `--run-name` | Embedding run to read |
+
+**Outputs:** `runs/<run-name>/figures/fig2_<metric>_topK<K>_ex<example>.png`,
+`fig3_meanabs_eta<eta>_ex<example>.png`, and `mesh_viz_summary.json`.
+
+### `vortex_eval.py` — Vortex-Alignment Evaluation (Table 2, §5.4)
+
+At each snapshot, ground truth is the top-10% nodes by vorticity magnitude
+(linear-triangle curl on the mesh, orientation-invariant) and predictions are
+top-η nodes (default η = round(0.10·N)) ranked by each method. Reports mean
+precision/recall/F1/Jaccard over time for SAE Variance/MeanAbs/Entropy
+aggregated activations, embedding norm, PCA baseline (`m = floor(K/κ)`), and
+seeded random. The PCA basis is fit once on a deterministic sample of test
+embedding files.
+
+```bash
+uv run python scripts/vortex_eval.py --hardware colab --run-name myrun \
+    --split test --example 0 --top-k 50
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--split` | `test` | Split for embeddings/examples |
+| `--example` | `0` | Example index (or use `--examples 0,1,2`) |
+| `--examples` | off | Comma-separated example indices |
+| `--top-k` | `50` | Global Top-K SAE dims per metric |
+| `--eta` | `round(0.10*N)` | Node budget for predictions |
+| `--max-frames` | off | Cap evaluated frames per example |
+| `--pca-max-files` | `50` | Embedding files used to fit PCA |
+| `--mgn-run` | same as `--run-name` | Embedding run to read |
+
+**Output:** `runs/<run-name>/vortex_eval.json` with per-method precision,
+recall, F1, and Jaccard (means and stds), global Top-K dims, PCA `m`, and
+example metadata.
+
 ---
 
 ## 6. Hardware Presets
@@ -456,6 +587,9 @@ uv run python scripts/train_mgn.py         --run-name my-exp --epochs 50
 uv run python scripts/extract_embeddings.py --run-name my-exp --split test
 uv run python scripts/train_sae.py         --run-name my-exp --epochs 50
 uv run python scripts/analyze.py           --run-name my-exp --split test
+uv run python scripts/temporal_analysis.py --run-name my-exp --split test --example 0
+uv run python scripts/mesh_viz.py          --run-name my-exp --split test --example 0
+uv run python scripts/vortex_eval.py       --run-name my-exp --split test --example 0
 ```
 
 ### 7.2 Resume Contract
@@ -494,10 +628,13 @@ Each run produces stage-scoped metadata files under `runs/<run-name>/<stage>/`
 and convenience copies at `runs/<run-name>/`:
 
 - **`<stage>/resolved_config.yaml`** — The resolved hardware config snapshot for
-  that stage (`mgn`, `extract`, `sae`, `analyze`), used by resume checks.
+  that stage (`mgn`, `extract`, `sae`, `analyze`, `temporal_analysis`,
+  `mesh_viz`, `vortex_eval`), used by resume checks.
 - **`<stage>/run_metadata.json`** — Timestamp, git commit, env info, args, and
   config snapshot for that stage.
-- **`analysis.json`** (analyze stage only) — Full analysis results.
+- **`analysis.json`** (analyze stage) — Full analysis results.
+- **`temporal_analysis.json`, `temporal_scores_ex*.npz`, `mesh_viz_summary.json`,
+  `vortex_eval.json`, `figures/*.png`** — Phase 2 analysis outputs.
 - TensorBoard logs are stage-scoped at `runs/<run-name>/tb/<stage>/`; pointing
   TensorBoard at `runs/<run-name>/tb` shows all stages.
 
@@ -619,6 +756,9 @@ bash scripts/colab.sh run train_mgn          --run-name colab-run --epochs 25
 bash scripts/colab.sh run extract_embeddings --run-name colab-run --split test
 bash scripts/colab.sh run train_sae          --run-name colab-run --epochs 25
 bash scripts/colab.sh run analyze            --run-name colab-run --split test
+bash scripts/colab.sh run temporal_analysis  --run-name colab-run --split test --example 0 --top-k 50
+bash scripts/colab.sh run mesh_viz           --run-name colab-run --split test --example 0 --top-k 50
+bash scripts/colab.sh run vortex_eval        --run-name colab-run --split test --example 0 --top-k 50
 ```
 
 `run` guards on the repo being synced, Drive being mounted, and the dataset
@@ -896,7 +1036,17 @@ runs/my-run/
 ├── extract/{resolved_config.yaml,run_metadata.json}
 ├── sae/{resolved_config.yaml,run_metadata.json}
 ├── analyze/{resolved_config.yaml,run_metadata.json}
+├── temporal_analysis/{resolved_config.yaml,run_metadata.json}
+├── mesh_viz/{resolved_config.yaml,run_metadata.json}
+├── vortex_eval/{resolved_config.yaml,run_metadata.json}
 ├── analysis.json            # Full analysis results (analyze stage)
+├── temporal_analysis.json   # Global vs time-local Jaccard (Fig. 1)
+├── temporal_scores_ex00000.npz
+├── mesh_viz_summary.json
+├── vortex_eval.json         # Table-2 vortex alignment results
+├── figures/fig1_jaccard_k50_ex0.png
+├── figures/fig2_variance_topK50_ex0.png
+├── figures/fig3_meanabs_eta100_ex0.png
 └── tb/<stage>/events.*      # Stage-scoped TensorBoard logs
 ```
 

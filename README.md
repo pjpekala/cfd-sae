@@ -72,6 +72,9 @@ bash scripts/colab.sh run train_mgn          --run-name myrun --epochs 25
 bash scripts/colab.sh run extract_embeddings --run-name myrun --split test
 bash scripts/colab.sh run train_sae          --run-name myrun --epochs 25
 bash scripts/colab.sh run analyze            --run-name myrun --split test
+bash scripts/colab.sh run temporal_analysis  --run-name myrun --split test --example 0 --top-k 50
+bash scripts/colab.sh run mesh_viz           --run-name myrun --split test --example 0 --top-k 50
+bash scripts/colab.sh run vortex_eval        --run-name myrun --split test --example 0 --top-k 50
 
 # 6) Pull a run's artifacts back to this machine (optional — Drive is the source of truth)
 bash scripts/colab.sh download myrun
@@ -188,8 +191,10 @@ Common script flags (all stages):
 
 ## Command Reference (per machine)
 
-The pipeline is four stages that chain on a shared `--run-name`:
-`train_mgn` → `extract_embeddings` → `train_sae` → `analyze`.
+The core pipeline stages chain on a shared `--run-name`:
+`train_mgn` → `extract_embeddings` → `train_sae` → `analyze`, followed by the
+paper-fidelity analyses `temporal_analysis` (Fig. 1 Jaccard), `mesh_viz`
+(Figs 2–3 latent footprints), and `vortex_eval` (Table 2 vortex alignment).
 Pick a stable run name so artifacts line up. `--resume` continues
 `train_mgn`/`train_sae` (needs explicit `--run-name`).
 
@@ -203,6 +208,9 @@ uv run python scripts/train_mgn.py         --hardware macbook --run-name myrun -
 uv run python scripts/extract_embeddings.py --hardware macbook --run-name myrun --split test
 uv run python scripts/train_sae.py         --hardware macbook --run-name myrun --epochs 50
 uv run python scripts/analyze.py           --hardware macbook --run-name myrun --split test
+uv run python scripts/temporal_analysis.py --hardware macbook --run-name myrun --split test --example 0
+uv run python scripts/mesh_viz.py          --hardware macbook --run-name myrun --split test --example 0
+uv run python scripts/vortex_eval.py       --hardware macbook --run-name myrun --split test --example 0
 ```
 
 ### Personal PC (desktop preset)
@@ -215,6 +223,9 @@ uv run python scripts/train_mgn.py         --hardware desktop --run-name myrun -
 uv run python scripts/extract_embeddings.py --hardware desktop --run-name myrun --split test
 uv run python scripts/train_sae.py         --hardware desktop --run-name myrun --epochs 50
 uv run python scripts/analyze.py           --hardware desktop --run-name myrun --split test
+uv run python scripts/temporal_analysis.py --hardware desktop --run-name myrun --split test --example 0
+uv run python scripts/mesh_viz.py          --hardware desktop --run-name myrun --split test --example 0
+uv run python scripts/vortex_eval.py       --hardware desktop --run-name myrun --split test --example 0
 ```
 
 ### Colab (google-colab-cli — persistent Drive-mounted GPU VM)
@@ -235,6 +246,9 @@ bash scripts/colab.sh run train_mgn          --run-name myrun --epochs 25
 bash scripts/colab.sh run extract_embeddings --run-name myrun --split test
 bash scripts/colab.sh run train_sae          --run-name myrun --epochs 25
 bash scripts/colab.sh run analyze            --run-name myrun --split test
+bash scripts/colab.sh run temporal_analysis  --run-name myrun --split test --example 0 --top-k 50
+bash scripts/colab.sh run mesh_viz           --run-name myrun --split test --example 0 --top-k 50
+bash scripts/colab.sh run vortex_eval        --run-name myrun --split test --example 0 --top-k 50
 
 # Pull a run's artifacts back to this machine (optional — Drive is the source of truth)
 bash scripts/colab.sh download myrun
@@ -270,7 +284,9 @@ validation set and stops when the held-out reconstruction MSE plateaus
 validation set stops decreasing"). The best-validation weights are restored at
 the end. Tune with `--patience` (epochs w/o improvement, default 5),
 `--min-epochs` (default 1), `--val-frac`, and `--no-val` to disable (fixed
-epochs). Embedding z-score stats are computed over the train subset only.
+epochs). Embeddings are fed raw to the SAE; the shared `b_dec` bias (initialized
+from the training-subset mean) handles centering, so no external z-score file is
+written.
 
 ### Hardware / GPU notes
 
@@ -325,12 +341,15 @@ Open it in Jupyter/Colab. It reuses `src/visualize.py` (shared plotting) and the
 existing `scripts.analyze` functions — no duplicated logic. Set the `run_name`
 widget to the run you want to explore.
 
-## Script Entry Points (Phase-1 Scaffolding)
+## Script Entry Points
 
 - `scripts/train_mgn.py`
 - `scripts/extract_embeddings.py`
 - `scripts/train_sae.py`
 - `scripts/analyze.py`
+- `scripts/temporal_analysis.py` (Fig. 1: global vs time-local Top-K + Jaccard)
+- `scripts/mesh_viz.py` (Figs 2–3: mesh-space latent visualisations)
+- `scripts/vortex_eval.py` (Table 2: vortex-alignment evaluation)
 
 Example command flow:
 
@@ -338,7 +357,10 @@ Example command flow:
 uv run python scripts/train_mgn.py --hardware auto --run-name smoke-run --epochs 1
 uv run python scripts/extract_embeddings.py --hardware auto --run-name smoke-run --split train --max-batches 10
 uv run python scripts/train_sae.py --hardware auto --run-name smoke-run --epochs 1 --max-steps 100
-uv run python scripts/analyze.py --hardware auto --run-name smoke-run
+uv run python scripts/analyze.py --hardware auto --run-name smoke-run --split test --top-k 5
+uv run python scripts/temporal_analysis.py --hardware auto --run-name smoke-run --split test --example 0 --top-k 5
+uv run python scripts/mesh_viz.py --hardware auto --run-name smoke-run --split test --example 0 --top-k 5 --frames 0,1 --etas 2,4 --fig3-eta 2
+uv run python scripts/vortex_eval.py --hardware auto --run-name smoke-run --split test --example 0 --top-k 5
 ```
 
 ## Notes on PyG Sparse Wheels
