@@ -143,10 +143,38 @@ cmd_new() {
 
 cmd_drive() {
   require_session
+  if [[ "$DRY_RUN" == 1 ]]; then
+    if [[ -n "$AUTH" ]]; then
+      echo "[dry-run] colab --auth=$AUTH drivemount -s $SESSION"
+    else
+      echo "[dry-run] colab drivemount -s $SESSION"
+    fi
+    return 0
+  fi
+  local rc=0
   if [[ -n "$AUTH" ]]; then
-    run_local colab --auth="$AUTH" drivemount -s "$SESSION"
+    colab --auth="$AUTH" drivemount -s "$SESSION" || rc=$?
   else
-    run_local colab drivemount -s "$SESSION"
+    colab drivemount -s "$SESSION" || rc=$?
+  fi
+  if [[ "$rc" != 0 ]]; then
+    # Occasionally DriveFS races ephemeral credential propagation right after
+    # browser auth and fails its first metadata-server request (404). Retry the
+    # mount now that credentials are present, without prompting auth again.
+    echo "[colab] drivemount failed (exit $rc); retrying mount with propagated credentials..."
+    local py
+    printf -v py '%s\n' \
+      "import os, time" \
+      "from google.colab import drive" \
+      "drive._message.blocking_request = lambda *a, **k: None" \
+      "time.sleep(2)" \
+      "try:" \
+      "    drive.mount('/content/drive', force_remount=True, timeout_ms=150000)" \
+      "except Exception as exc:" \
+      "    print('[colab] retry mount failed:', type(exc).__name__, exc)" \
+      "    raise SystemExit(1)" \
+      "print('[colab] Drive mounted after retry:', os.path.isdir('/content/drive/MyDrive'))"
+    run_py "$py" 240 || return "$rc"
   fi
 }
 
